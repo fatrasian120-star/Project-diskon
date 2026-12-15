@@ -1,0 +1,98 @@
+name: render-adegan
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "stills = 16 foto cek, video = penuh (71 detik)"
+        type: choice
+        options: [stills, video]
+        default: stills
+      res:
+        description: "lebar video"
+        type: choice
+        options: ["720", "1080"]
+        default: "720"
+      kualitas:
+        description: "cepat = 12 sampel, 2 bounce | normal = 24 sampel, 3 bounce"
+        type: choice
+        options: [cepat, normal]
+        default: cepat
+      langkah:
+        description: "1 = semua frame | 2 = tiap 2 frame (separuh waktu, gaya animasi on twos)"
+        type: choice
+        options: ["1", "2"]
+        default: "1"
+      shards:
+        description: "jumlah job paralel (akun gratis hanya menjalankan 20 sekaligus)"
+        type: choice
+        options: ["20", "40", "60"]
+        default: "20"
+
+jobs:
+  siapkan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+      args: ${{ steps.m.outputs.args }}
+    steps:
+      - id: m
+        run: |
+          if [ "${{ inputs.mode }}" = "stills" ]; then N=1; else N=${{ inputs.shards }}; fi
+          echo "matrix=$(python3 -c "import json; print(json.dumps(list(range($N))))")" >> "$GITHUB_OUTPUT"
+          if [ "${{ inputs.kualitas }}" = "cepat" ]; then A="--samples 12 --bounce 2"; else A="--samples 24"; fi
+          echo "args=$A --langkah ${{ inputs.langkah }}" >> "$GITHUB_OUTPUT"
+
+  render:
+    needs: siapkan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.siapkan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Cache pip (bpy besar, jangan diunduh ulang)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-bpy-4.5.13
+      - name: Pasang pustaka sistem
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 libxkbcommon0 libsm6
+      - name: Pasang Blender
+        run: pip install bpy==4.5.13
+      - name: Render
+        run: python scene.py --mode ${{ inputs.mode }} --res ${{ inputs.res }} ${{ needs.siapkan.outputs.args }} --shard ${{ matrix.shard }} --shards ${{ strategy.job-total }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frame-${{ matrix.shard }}
+          path: out/*.png
+          compression-level: 0
+
+  gabung:
+    needs: [siapkan, render]
+    if: inputs.mode == 'video'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: frame-*
+          merge-multiple: true
+          path: out
+      - name: Gabung jadi MP4
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          L=${{ inputs.langkah }}
+          T=$(python3 -c "import kamera_plan as P; print(P.FRAMES)")
+          test "$(ls out/f*.png | wc -l)" -eq "$(( (T + L - 1) / L ))"
+          ffmpeg -framerate $((30 / L)) -pattern_type glob -i 'out/f*.png' -vf fps=30 -c:v libx264 -crf 18 -pix_fmt yuv420p video.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video-jadi
+          path: video.mp4
